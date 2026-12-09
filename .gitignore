@@ -1,0 +1,14 @@
+# Local and generated files
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+.idea/
+.vscode/
+.pi/
+.cache/
+.tmp/
+dist/
+build/
+node_modules/
