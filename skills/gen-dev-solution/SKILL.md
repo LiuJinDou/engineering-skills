@@ -1,64 +1,64 @@
 ---
 name: gen-dev-solution
-description: 根据代码改动（commit/diff）重新生成 Jira Issue 的「开发方案」章节。严格遵循 Jira wiki markup 格式，通过 REST API 读取原始描述、定位锚点替换、PUT 写回并回读校验。适用于用户提供 commit/issue 并要求「生成/重新生成/更新开发方案」的场景。
+description: Regenerate the 'Development Plan' section of a Jira Issue based on code changes (commit/diff). Follows Jira wiki markup format strictly, using REST API to read the original description, locate the anchor point for replacement, PUT the updated content back, and re-read to verify. For scenarios where the user provides a commit hash or issue key and asks to 'generate/re-generate/update the development plan'.
 ---
 
-# 根据开发结果重新生成开发方案
+# Regenerate Development Plan from Code Changes
 
-本文档沉淀自实际踩坑经验。凡是生成/更新 Jira Issue 的「开发方案」章节，必须遵循下面的流程与 wiki markup 语法，否则会出现列表编号全是 1、花括号内容被当宏解析、段落换行错乱等显示问题。
+This document is distilled from real-world pitfalls. When generating/updating the 'Development Plan' section of a Jira Issue, you must follow the workflow and wiki markup syntax below, or you'll encounter display issues like all list numbers being 1, curly braces being parsed as macros, and paragraph line breaks being incorrect.
 
-## 触发条件
+## Trigger Conditions
 
-当用户说以下内容时触发：
-- "生成开发方案" / "重新生成开发方案" / "更新开发方案"
-- 提供 commit hash 或 Jira issue 号，要求"按之前的方式生成/更新开发方案"
-- 代码改动已完成，需要把开发结果回写到 Jira
+Trigger when the user says any of the following:
+- "Generate development plan" / "Re-generate development plan" / "Update development plan"
+- Provides a commit hash or Jira issue key and asks to "generate/update the development plan as before"
+- Code changes are completed and the development outcome needs to be written back to Jira
 
-## 一、前置：获取 Jira 凭证（PAT）
+## 1. Prerequisite: Obtain Jira Credentials (PAT)
 
-Jira REST API 操作所需的 PAT 从**已加载的 JiraConflunce MCP 配置**中读取（认证信息在 `mcpServers.JiraConflunce.env` 下）。配置文件位置随开发者/IDE 不同而不同，按下面顺序找，命中哪个用哪个：
+The PAT required for Jira REST API operations is read from the **loaded JiraConflunce MCP configuration** (credentials in `mcpServers.JiraConflunce.env`). Configuration file locations vary by developer/IDE; follow this order to find them:
 
-| IDE / 工具 | 常见配置路径 |
+| IDE / Tool | Common config path |
 |------------|--------------|
 | Trae | `~/.trae-cn-server/data/Machine/mcp.json` |
 | Cursor | `~/.cursor/mcp.json` |
-| Claude Code | `~/.claude.json`（顶层 `mcpServers` 字段） |
-| Claude Desktop | `~/.config/Claude/claude_desktop_config.json`（Linux）/ `~/Library/Application Support/Claude/claude_desktop_config.json`（macOS） |
+| Claude Code | `~/.claude.json` (top-level `mcpServers` field) |
+| Claude Desktop | `~/.config/Claude/claude_desktop_config.json` (Linux) / `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS) |
 | Windsurf | `~/.codeium/windsurf/mcp_config.json` |
-| VS Code | `~/.vscode/mcp.json`（用户级）/ `.vscode/mcp.json`（项目级） |
-| opencode | `~/.config/opencode/opencode.json`（全局）/ `opencode.json`（项目级） |
-| 项目级 | `<项目根>/.mcp.json` |
+| VS Code | `~/.vscode/mcp.json` (user-level) / `.vscode/mcp.json` (project-level) |
+| opencode | `~/.config/opencode/opencode.json` (global) / `opencode.json` (project-level) |
+| Project-level | `<project-root>/.mcp.json` |
 
-一个都找不到时，用 `JIRA_PERSONAL_TOKEN` 全局搜索定位（该 key 唯一）：
+If none of these are found, use `JIRA_PERSONAL_TOKEN` to search globally (this key is unique):
 
 ```bash
 grep -rl "JIRA_PERSONAL_TOKEN" ~/.trae-cn-server ~/.cursor ~/.claude.json ~/.config/Claude ~/.codeium ~/.vscode ~/.config/opencode . 2>/dev/null | head -5
 ```
 
-找到后抽取 PAT（把 `<配置文件>` 换成实际路径）：
+Once found, extract the PAT (replace `<config-file>` with the actual path):
 
 ```bash
-cat <配置文件> | python3 -c "import json,sys; d=json.load(sys.stdin); e=d['mcpServers']['JiraConflunce']['env']; print('JIRA_URL=' + e['JIRA_URL']); print('JIRA_TOKEN=' + e['JIRA_PERSONAL_TOKEN'])"
+cat <config-file> | python3 -c "import json,sys; d=json.load(sys.stdin); e=d['mcpServers']['JiraConflunce']['env']; print('JIRA_URL=' + e['JIRA_URL']); print('JIRA_TOKEN=' + e['JIRA_PERSONAL_TOKEN'])"
 ```
 
-> 注意：`mcpServers.JiraConflunce.env` 的抽取结构适用于 Trae / Cursor / Claude 这类 MCP 标准 schema；VS Code 用顶层 `servers`、opencode 用顶层 `mcp`（env 写作 `environment`）。若上面命令报 KeyError，直接打开命中的文件，取 `JIRA_URL` 与 `JIRA_PERSONAL_TOKEN` 两行即可。
+> Note: The `mcpServers.JiraConflunce.env` extraction structure applies to MCP-standard schema IDEs like Trae/Cursor/Claude; VS Code uses top-level `servers`, opencode uses top-level `mcp` (where `env` is written as `environment`). If the above command throws a KeyError, open the matched file and fetch the `JIRA_URL` and `JIRA_PERSONAL_TOKEN` lines directly.
 
-- 认证方式：Header 用 `Authorization: Bearer <PAT>`，**不能用 Basic**（Basic 会 401）。
-- 后续命令中引用的环境变量：
-  - `JIRA_BASE_URL` = JIRA_URL（如 `https://jira.i.uco.com/`）
+- Authentication: Use header `Authorization: Bearer <PAT>`, **never Basic** (Basic returns 401).
+- Environment variables referenced in subsequent commands:
+  - `JIRA_BASE_URL` = JIRA_URL (e.g., `https://jira.i.uco.com/`)
   - `JIRA_API_TOKEN` = JIRA_PERSONAL_TOKEN
 
-## 二、获取代码改动并理解逻辑
+## 2. Obtain Code Changes and Understand the Logic
 
-- `git show <commit>` 或 `git diff` 查看改动；`git log --oneline -8` 定位最近提交。
-- 读相关源码上下文，理解改动的调用链、触发分支（如提前 return、拦截条件、兜底分支）。
-- **重点**：改动若是「抽取方法/重构」类，必须理解新方法在调用链中的位置，以及它相对原逻辑是否改变了执行时机（如从「方法内联、提前 return 后走不到」变为「独立调用、无条件执行」，从而覆盖新场景）。
+- Use `git show <commit>` or `git diff` to view changes; `git log --oneline -8` to locate recent commits.
+- Read the relevant source code context to understand the call chain, triggering branches (e.g., early return, filter conditions, fallback branches).
+- **Key point**: If the change is a 'method extraction/refactoring', you must understand the new method's position in the call chain and whether it changes execution timing relative to the original logic (e.g., from 'inline within method, unreachable after early return' to 'standalone call, always executed', thus covering new scenarios).
 
-## 三、读取 Issue 原始描述（关键前提）
+## 3. Read the Original Issue Description (Critical Prerequisite)
 
-- Jira Description 实际存储的是 **wiki markup**（如 `h2. *背景*`、`# 条目`、`* 条目`、`{code:sql}...{code}`），**不是** Markdown。
-- 用 `jira_get_issue`（MCP）读取到的是服务端转好的类 Markdown 文本，**不要拿它当原文去拼接写回**。
-- **必须用 Jira REST API 读取原始字段**再拼接：
+- Jira Description is stored as **wiki markup** (e.g., `h2. *Background*`, `# item`, `* item`, `{code:sql}...{code}`), **not** Markdown.
+- Reading via `jira_get_issue` (MCP) returns server-side rendered Markdown-like text—**never use this as the original for writing back**.
+- **Must use Jira REST API to read the raw field** and then拼接:
 
 ```bash
 curl -s -H "Authorization: Bearer $JIRA_API_TOKEN" \
@@ -66,11 +66,11 @@ curl -s -H "Authorization: Bearer $JIRA_API_TOKEN" \
   -o /tmp/issue.json
 ```
 
-- 提取原始字段：
+- Extract the raw field:
   `python3 -c "import json; print(json.load(open('/tmp/issue.json'))['fields']['description'])"`
-- 用原始 `h2. *xxx*` 锚点切分。INT issue 常见章节标题（顺序）：背景 / 业务期望 / 产品方案 / 开发方案 / 注意事项 / 自测场景 / 上线操作。
+- Split by the original `h2. *xxx*` anchors. Common INT issue section titles (order): Background / Business Expectation / Product Plan / Development Plan / Notes / Self-test Scenarios / Deployment Operations.
 
-## 四、定位「开发方案」章节并替换
+## 4. Locate the 'Development Plan' Section and Replace
 
 ```python
 import re
@@ -79,12 +79,12 @@ start = desc.find('h2. *开发方案*')
 if start == -1:
     raise RuntimeError('未找到「开发方案」锚点，停止写入，禁止在无锚点情况下追加/覆盖描述')
 
-# 默认结束位置：下一个 h2（注意事项/自测场景/测试环境配置等因单而异，动态定位，不写死）
+# Default end position: next h2 (Notes/Self-test Scenarios/Environment Config vary per issue, locate dynamically, do not hard-code)
 m = re.search(r'^h2\.', desc[start + 1:], flags=re.M)
 next_h2 = start + 1 + m.start() if m else len(desc)
 
-# 若「开发方案」章节内存在用户手动添加的内容（图片 !image-...png! / 测试订单备注），
-# 替换到该内容之前为止，保留用户手动内容
+# If the 'Development Plan' section already contains user-added content (images `!image-...png!` / test order notes),
+# replace only up to that content, preserving the user-added content
 img_pos = desc.find('!image-', start, next_h2)
 end = img_pos if img_pos != -1 else next_h2
 
@@ -92,43 +92,43 @@ prefix, suffix = desc[:start], desc[end:]
 new_desc = prefix + NEW_CONTENT.rstrip('\n') + ('\n\n' + suffix if suffix else '\n')
 ```
 
-- 只替换「开发方案」锚点与「用户手动内容 / 下一个 h2」之间的内容，**绝不改动 prefix/suffix 里其它章节**。
-- **找不到起始锚点必须中止并报错**，禁止把新内容直接拼接到描述末尾。
-- 下一章标题必须动态定位；若开发方案已是最后章节，suffix 为空，保留一个结尾换行。
-- **章节内若已有用户手动添加的截图/测试备注（`!image-` 开头），必须保留**，替换边界设为 `!image-` 之前，不要覆盖。
+- Replace **only** the content between the 'Development Plan' anchor and 'user-added content / next h2'; **never modify other sections in prefix/suffix**.
+- **Must abort and error if the start anchor is not found**; do not append/overwrite the description with new content directly at the end.
+- The next section title must be located dynamically; if Development Plan is the last section, suffix is empty, retain one trailing newline.
+- **If the section already has user-added screenshots/notes (`!image-` prefix), they must be preserved**; set the replacement boundary to before the first `!image-`, do not overwrite.
 
-## 五、wiki markup 语法要点（不遵守会显示错乱）
+## 5. Wiki Markup Syntax Essentials (Display errors if not followed)
 
-### 1. 列表/编号：条目必须连续、条目之间不能有空行 ⭐核心坑
+### 1. Lists/Numbering: Items must be continuous, no blank lines between items ⭐ Core Pitfall
 
-- **同一条目之间插空行 → Jira 会把每条拆成独立的 `<ol>`，每条都从 1 开始（看起来全是 1）。**
-- 正确写法：一个列表块内，条目之间用**单个换行**连接，条目行首的标记（`#` 或 `*`）连续出现。用空行分隔的是「不同的列表块」，不是「列表里的条目」。
+- **Blank line between items in the same list → Jira splits each into independent `<ol>`, each starting from 1 (appears as all 1s).**
+- Correct: Within one list block, items are connected by a **single newline**, the marker (`#` or `*`) at the start of the line appears continuously. Blank lines separate 'different list blocks', not 'items within a list'.
   ```
-  # 拆分侧：Constant/Split/Dimension 新增 PRODUCT_TAG=3。
-  # MergeRuleType 新增 DESIGNATED_TAG=3。
-  # MergeService 改 canMergeJudgeByProduct。
+  # On split side: Constant/Split/Dimension adds PRODUCT_TAG=3.
+  # MergeRuleType adds DESIGNATED_TAG=3.
+  # MergeService modifies canMergeJudgeByProduct.
   ```
-  会渲染成一条连续编号的 `<ol>`（1、2、3）。
-- `#`（有序/数字）与 `*`（无序/圆点）**不要混在同一块**；需要次级/分组信息时另起一个列表块并加说明句。
+  Renders as a single continuous numbered `<ol>` (1, 2, 3).
+- `#` (ordered/numbered) and `*` (unordered/dot) **must not be mixed in the same block**; for sub-items/groups, start a new list block with an explanatory sentence.
 
-### 2. 花括号内容会被当成 Jira 宏 ⭐核心坑
+### 2. Curly Braces Content is Parsed as Jira Macro ⭐ Core Pitfall
 
-- 写 `{1:产品编码,2:品牌}` 会被解析成宏，渲染错乱。
-- 改写为纯文本，例如 `产品编码(1)、品牌(2)`、`CONTAIN_NOT_MERGE=0 限制不合并`、`PRODUCT=1`。
-- 实在要字面量花括号，用 `{noformat}` 或代码块包裹。
+- Writing `{1:Product Code,2:Brand}` gets parsed as a macro, causing rendering errors.
+- Rewrite as plain text: `Product Code(1), Brand(2)`, `CONTAIN_NOT_MERGE=0 restricts no-merge`, `PRODUCT=1`.
+- If literal curly braces are unavoidable, wrap with `{noformat}` or code blocks.
 
-### 3. 换行符：单一 `\n` 即可，不要双重 CRLF ⭐核心坑
+### 3. Line Breaks: Single `\n` only, no double CRLF ⭐ Core Pitfall
 
-- 用代码拼接时若先 `content.replace('\n','\r\n')` 又用 `'\r\n'.join(lines)`，会产生 `\r\r\n`，把段落/列表解析打断。
-- 统一用单 `\n` 分隔行，交给 Jira 渲染。最终 PUT 的 body 是 JSON 字符串，`\n` 会被正确存储。
+- If `content.replace('\n','\r\n')` is called first, then `'\r\n'.join(lines)`, `\r\r\n` is produced, breaking paragraph/list parsing.
+- Uniformly use single `\n` to separate lines, let Jira render. The final PUT body is a JSON string, `\n` will be stored correctly.
 
-### 4. 标题层级
+### 4. Heading Levels
 
-- `h2. *一级*`（= 每个大章节，已有模板勿改），方案内小节用 `h4. 小节`。
-- 标题文本可用 `*加粗*`，如 `h4. *核心逻辑*`。
-- `自测场景` 是「开发方案」下的模板自带小节，保持 `h3. *自测场景*` 不变。
+- `h2. *Primary*` (= each major section, existing templates must not be changed), use `h4.` for technical sub-sections.
+- Heading text can use `*bold*`, e.g., `h4. *Core Logic*`.
+- `Self-test Scenarios` is a template sub-section under 'Development Plan', keep `h3. *Self-test Scenarios*` unchanged.
 
-### 5. 代码块
+### 5. Code Blocks
 
 ```
 {code:sql}
@@ -136,66 +136,66 @@ ALTER TABLE `SalesOrderSplitRule` ADD COLUMN `tagSplitType` smallint ...;
 {code}
 ```
 
-- 语言类型：sql / php / bash 等。代码块首尾 `{code:语言}` 与 `{code}` 各占一行。
+- Language types: sql / php / bash, etc. Code block start/end `{code:lang}` and `{code}` each occupy one line.
 
-### 6. 其它
+### 6. Others
 
-- 英文半角符号保持原样即可；避免在正文里用会被转义的裸 `{`、`}`。
-- 内联强调可用 `*文本*`。代码标识符（方法名/变量名/字段名）用纯文本写，不要用 `{{}}` 或 `{}` 包裹（易踩宏坑）。
+- Maintain English half-width punctuation as-is; avoid bare `{` and `}` in the body (prone to escaping).
+- Inline emphasis can use `*text*`. Code identifiers (method names/variable names/field names) are written in plain text, do not wrap with `{{}}` or `{}` (prone to macro pitfalls).
 
-### 7. 表格（回传字段描述专用，四要素之一）
+### 7. Tables (Specialized for field return descriptions, one of four elements)
 
-Jira wiki markup 表格语法（**不是** Markdown 表格）：表头行每格用双竖线 `||列名||`，数据行每格用单竖线 `|值|`，**每行首尾都要有竖线**；表格块前后各留一个空行与正文分隔，表格行之间不要插空行。表名/库名按规范写全 `库名.表名`（OPS / INT / OMS，Trino 写 `catalog.schema.table`）。
+Jira wiki markup table syntax (**not** Markdown table): Header row uses double pipe `||Column Name||`, data row uses single pipe `|Value|`, **both ends of each row must have a pipe**; leave one blank line before and after the table block to separate from body text, no blank lines between table rows. Write full table names/database names as `database.table` (OPS / INT / OMS, Trino writes `catalog.schema.table`).
 
-模板一：文件/字段回传品牌系统（描述中间表字段如何回传给品牌方，取值来源落到 OMS 具体表字段）
-
-```
-h4. *文件/字段回传品牌系统*
-||中间表字段||类型/长度||是否必填||取值来源OMS||字段说明||
-|platform_order_id|varchar(64)|是|OMS.SalesOrder.platformOrderId|平台订单号|
-|grand_total|decimal(12,2)|是|OMS.SalesOrder.grandTotal|订单总额|
-```
-
-模板二：数据回传中间表（描述目标中间表自身的字段构成与上游取值）
+Template 1: File/Field Return to Brand System (describes how intermediate table fields are returned to the brand side, values sourced from specific OMS table fields)
 
 ```
-h4. *数据回传中间表*
-||字段名||是否必填||取值中间表字段||字段说明||
-|platform_order_id|是|platform_order_id|平台订单号，唯一键组成部分|
-|payload|否|（空值兜底 '{}'）|扩展属性 JSON|
+h4. *File/Field Return to Brand System*
+||Intermediate Table Field||Type/Length||Required||OMS Source Field||Field Description||
+|platform_order_id|varchar(64)|Yes|OMS.SalesOrder.platformOrderId|Platform Order ID|
+|grand_total|decimal(12,2)|Yes|OMS.SalesOrder.grandTotal|Order Total Amount|
 ```
 
-- 小节标题用 `h4. *标题*`，**不要**写成带方括号的 `[文件/字段回传品牌系统]`——裸方括号在 Jira 中可能被当作页面链接解析。
-- 单元格内不要再放裸花括号；需要枚举/映射时写纯文本（如 `状态：0待处理、1成功、2失败`）。
-- 仅在需求确实涉及品牌回传/中间表字段映射时输出这两张表；无字段映射的需求不强制。
-
-## 六、开发方案内容结构模板
-
-`NEW_CONTENT` 建议按下述结构组织（小节用 `h4`，自测场景用 `h3`）：
+Template 2: Data Return to Intermediate Table (describes the target intermediate table's field composition and upstream value sources)
 
 ```
-h2. *开发方案*
-h4. *现状逻辑*
-[改动前逻辑、拦截条件、触发分支；点名被新改动覆盖的异常场景]
-
-h4. *本次改动*
-[改动内容与步骤，用 # 列表编号]
-[补充说明/放行原理]
-
-h4. *影响范围*
-# 仅影响 XXX 链路；不改动既有 XXX 逻辑
-# 行为不变的场景：……
-# 无数据库变更、无 parameter 配置变更（无需 need-config-update 标签）
-
-h3. *自测场景*
-# 用例1
-# 用例2
-# 回归：……
+h4. *Data Return to Intermediate Table*
+||Field Name||Required||Source Intermediate Table Field||Field Description||
+|platform_order_id|Yes|platform_order_id|Platform Order ID, part of unique key|
+|payload|No|('{}' default)|Extended attributes JSON|
 ```
 
-## 七、写回与校验
+- Sub-section title uses `h4. *Title*`, **do not** write as `[File/Field Return to Brand System]` with brackets—bare brackets in Jira may be parsed as page links.
+- Do not place bare curly braces inside cells; for enumeration/mapping, use plain text (e.g., `Status: 0 Pending, 1 Success, 2 Failure`).
+- Output only these two tables if the requirement truly involves brand return/intermediate table field mapping; do not force them if no field mapping is involved.
 
-- **更新必须走 Jira REST API（PUT），不要用 jira MCP 工具**：
+## 6. Development Plan Content Structure Template
+
+`NEW_CONTENT` is recommended to be organized in the following structure (sub-sections use `h4`, self-test scenarios use `h3`):
+
+```
+h2. *Development Plan*
+h4. *Current Logic*
+[Logic before change, filter conditions, triggering branches; name abnormal scenarios covered by the new change]
+
+h4. *This Change*
+[Change content and steps, numbered with # list]
+[Supplementary explanation / rationale for release]
+
+h4. *Scope of Impact*
+# Only affects XXX flow; does not modify existing XXX logic
+# Scenarios with unchanged behavior: ...
+# No database changes, no parameter configuration changes (no need for need-config-update tag)
+
+h3. *Self-test Scenarios*
+# Test case 1
+# Test case 2
+# Regression: ...
+```
+
+## 7. Write Back and Verification
+
+- **Updates must go through Jira REST API (PUT), do not use jira MCP tools**:
 
 ```bash
 curl -s -o /dev/null -w "%{http_code}\n" -X PUT \
@@ -204,28 +204,28 @@ curl -s -o /dev/null -w "%{http_code}\n" -X PUT \
   "${JIRA_BASE_URL}rest/api/2/issue/INT-XXXXX"
 ```
 
-成功返回 204。
+Success returns 204.
 
-- PUT 后**必须回读校验渲染结果**（列表编号是否连续、宏是否被吞、用户手动内容是否保留）：
+- **After PUT, must re-read to verify rendering result** (list numbers are continuous, macros are not swallowed, user-added content is retained):
 
 ```bash
 curl -s -H "Authorization: Bearer $JIRA_API_TOKEN" \
   "${JIRA_BASE_URL}rest/api/2/issue/INT-XXXXX?expand=renderedFields&fields=description"
 ```
 
-- 校验要点：
-  - `renderedFields.description` 中，同级条目应同处一个 `<ol>`（编号连续），`{code:sql}` 正常。
-  - 标题层级：`h2`（大章节）/ `h4`（技术小节）/ `h3`（自测场景）。
-  - prefix（开发方案之前）与用户手动内容及后缀（图片/测试环境配置之后）应**逐字节一致**。
+- Verification要点:
+  - In `renderedFields.description`, items in the same level should be in the same `<ol>` (continuous numbering), `{code:sql}` renders correctly.
+  - Heading levels: `h2` (major sections) / `h4` (technical sub-sections) / `h3` (self-test scenarios).
+  - Prefix (before Development Plan) and user-added content and suffix (after images/Environment Configuration) should be **byte-identical**.
 
-## 八、踩坑症状速查（看到即排查）
+## 8. Troubleshooting Quick Reference (Check when symptoms appear)
 
-| 症状 | 根因 | 处理 |
+| Symptom | Root Cause | Resolution |
 |------|------|------|
-| 列表编号全是 1 | 同一条目间插了空行 → 每条独立 `<ol>` | 条目间去空行、单 `\n` 连续 |
-| `{1:...}` 之类内容渲染异常/消失 | 被 Jira 当宏 | 改纯文本或 `{noformat}`/代码块 |
-| 段落/列表粘连或解析断 | 拼接产生 `\r\r\n` | 全程单 `\n` |
-| 写入后章节错位/被破坏 | 拿 MCP 的 Markdown 渲染文当原文写回 | 用 REST 读原始 wiki markup 再切分 |
-| 401 鉴权失败 | 用 Basic 而非 Bearer | 用 `Authorization: Bearer $JIRA_API_TOKEN` |
-| 覆盖了用户手动添加的截图/备注 | 替换边界取到下一个 h2 | 边界改为章节内首个 `!image-` 之前 |
-| 找不到 PAT | 配置文件路径随 IDE 不同、写死了单一路径 | 按第一节的路径表/grep 定位当前环境的 JiraConflunce 配置 |
+| List numbers all 1 | Blank line inserted between items in the same list → Each becomes an independent `<ol>` | Remove blank lines between items, use single `\n` to connect |
+| `{1:...}` content renders abnormally/disappears | Parsed as Jira macro | Rewrite as plain text or wrap in `{noformat}`/code block |
+| Paragraph/list stuck together or parsing broken | `\r\r\n` produced during拼接 | Use single `\n` throughout |
+| Section misaligned/broken after write | Used MCP's rendered Markdown as original | Read original wiki markup via REST then split |
+| 401 auth failure | Using Basic instead of Bearer | Use `Authorization: Bearer $JIRA_API_TOKEN` |
+| Overwrote user-added screenshots/notes | Replacement boundary extended to next h2 | Set boundary to before the first `!image-` in the section |
+| Cannot find PAT | Config file paths vary by IDE, hard-coded single path does not apply | Locate current environment's JiraConflunce config by path table/grep |
